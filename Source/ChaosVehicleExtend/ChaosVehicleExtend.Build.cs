@@ -25,7 +25,9 @@ public class ChaosVehicleExtend : ModuleRules
 		PublicDependencyModuleNames.AddRange(
 			new string[]
 			{
-				"Core", 
+				"Core",
+				"AIModule",
+				"EnhancedInput",
 				"Water",
 				"ChaosModularVehicleEngine",
 				"GameplayAbilities",

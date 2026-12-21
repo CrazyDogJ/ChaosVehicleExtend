@@ -20,7 +20,14 @@ float UChaosVehicleExtendLibrary::GetModularVehicleSpeed(const UModularVehicleBa
 
 void UChaosVehicleExtendLibrary::SetModularVehicleCOM(const UModularVehicleBaseComponent* Comp, const FVector& COM)
 {
-	// 修复：物理组件和外部粒子在注册、拆卸期间都可能不存在。
+	// Existing graphs pass an absolute cluster-local position. Extended vehicles persist it on authority.
+	if (const auto* Extended = Cast<UModularVehicleExtendComponent>(Comp))
+	{
+		const_cast<UModularVehicleExtendComponent*>(Extended)->SetCenterOfMassOverride(COM);
+		return;
+	}
+
+	// Preserve the legacy one-shot implementation for non-extended engine components.
 	if (Comp && Comp->ClusterUnionComponent)
 	{
 		if (const auto PhysicsObject = Comp->ClusterUnionComponent->GetPhysicsObjectByName(""))

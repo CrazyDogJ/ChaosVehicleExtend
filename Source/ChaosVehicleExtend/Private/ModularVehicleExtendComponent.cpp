@@ -1,13 +1,60 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 #include "ModularVehicleExtendComponent.h"
 
 #include "Net/UnrealNetwork.h"
+#include "Physics/Experimental/PhysScene_Chaos.h"
+#include "PBDRigidsSolver.h"
+#include "Physics/NetworkPhysicsComponent.h"
+#include "Physics/NetworkPhysicsSettingsComponent.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "WorldPartition/WorldPartitionLevelStreamingPolicy.h"
 #include "WorldPartition/WorldPartitionSubsystem.h"
 
 UModularVehicleExtendComponent::UModularVehicleExtendComponent()
 {
+}
+
+void UModularVehicleExtendComponent::OnCreatePhysicsState()
+{
+	Super::OnCreatePhysicsState();
+	RefreshCenterOfMass();
+	LastStreamingReady.Reset();
+
+	if (!ClusterUnionComponent || !NetworkPhysicsComponent || !FMath::IsFinite(VehicleCorrectionSeconds)
+		|| VehicleCorrectionSeconds <= 0.f
+		|| !GetOwner() || GetOwner()->GetNetMode() != NM_Client
+		|| GetOwner()->GetPhysicsReplicationMode() != EPhysicsReplicationMode::Resimulation
+		|| GetOwner()->FindComponentByClass<UNetworkPhysicsSettingsComponent>())
+	{
+		return;
+	}
+
+	// Per-vehicle render interpolation only. Keep resimulation, units and hard-snap limits intact.
+	if (auto* Object = ClusterUnionComponent->GetPhysicsObjectByName(NAME_None))
+	{
+		FNetworkPhysicsSettingsResimulationErrorCorrection Settings;
+		if (!FNetworkPhysicsSettingsResimulationErrorCorrection::FromPhysicObject(Object, Settings))
+		{
+			Settings.bOverrideResimErrorInterpolationSettings = true;
+			Settings.ResimErrorCorrectionDuration = FMath::Clamp(VehicleCorrectionSeconds, 0.01f, 1.f);
+			Settings.ApplySettings_External(Object);
+			bAppliedCorrection = true;
+		}
+	}
+}
+
+void UModularVehicleExtendComponent::OnDestroyPhysicsState()
+{
+	StopCenterOfMass();
+	if (bAppliedCorrection && ClusterUnionComponent)
+	{
+		FNetworkPhysicsSettingsResimulationErrorCorrection::ResetSettings_External(
+			ClusterUnionComponent->GetPhysicsObjectByName(NAME_None));
+	}
+	bAppliedCorrection = false;
+	Super::OnDestroyPhysicsState();
 }
 
 void UModularVehicleExtendComponent::RemoveVehicleModule(AVehicleModuleBaseActor* ModuleActor)
@@ -88,19 +135,20 @@ void UModularVehicleExtendComponent::UpdateAttachment(const float DeltaSecond)
 	{
 		if (IsValid(Seat.Actor) && IsValid(Seat.Primitive) && Seat.Actor->GetAttachParentActor() == GetOwner())
 		{
-			FVector CompVelocity = Seat.Primitive->GetComponentVelocity();
+			// The socket already follows the interpolated chassis. Extrapolating by frame time
+			// causes the seat to lurch when the render frame rate changes.
 			const auto SocketTransform = Seat.Primitive->GetSocketTransform(Seat.Socket);
 			const auto TransformedLocation = SocketTransform.TransformPosition(Seat.Offset.GetLocation());
 			const auto TransformedRotator = SocketTransform.TransformRotation(Seat.Offset.GetRotation());
-			Seat.Actor->SetActorTransform(FTransform(TransformedRotator, TransformedLocation + CompVelocity * DeltaSecond));
+			Seat.Actor->SetActorTransform(FTransform(TransformedRotator, TransformedLocation));
 		}
 	}
 }
 
-void UModularVehicleExtendComponent::UpdateStreamingLevel() const
+void UModularVehicleExtendComponent::UpdateStreamingLevel()
 {
 	const auto WPS = GetWorld()->GetSubsystem<UWorldPartitionSubsystem>();
-	if (!WPS || !ClusterUnionComponent || !GetOwner())
+	if (!WPS || !ClusterUnionComponent || !ClusterUnionComponent->GetPhysicsObjectByName(NAME_None) || !GetOwner() || !VehicleSimulationPT)
 	{
 		return;
 	}
@@ -111,11 +159,28 @@ void UModularVehicleExtendComponent::UpdateStreamingLevel() const
 	Query.bUseGridLoadingRange = false;
 	const auto IsStreamingCompleted = WPS->IsStreamingCompleted(EWorldPartitionRuntimeCellState::Activated, {Query}, true);
 
-	ClusterUnionComponent->SetSimulatePhysics(IsStreamingCompleted);
-	if (VehicleSimulationPT && VehicleSimulationPT->SimModuleTree)
+	// SetSimulatePhysics queues both rigid state and anchoring commands on a cluster union.
+	if (LastStreamingReady.IsSet() && LastStreamingReady.GetValue() == IsStreamingCompleted)
 	{
-		VehicleSimulationPT->SimModuleTree->SetSimulationEnabled(IsStreamingCompleted);
+		return;
 	}
+	FPhysScene* Scene = GetWorld()->GetPhysicsScene();
+	Chaos::FPhysicsSolver* Solver = Scene ? Scene->GetSolver() : nullptr;
+	if (!Solver)
+	{
+		return;
+	}
+	LastStreamingReady = IsStreamingCompleted;
+	ClusterUnionComponent->SetSimulatePhysics(IsStreamingCompleted);
+
+	// DestroyVehicleSim defers deletion of this simulation on the same solver queue.
+	Solver->EnqueueCommandImmediate([Simulation = VehicleSimulationPT.Get(), IsStreamingCompleted]()
+	{
+		if (Simulation->SimModuleTree)
+		{
+			Simulation->SimModuleTree->SetSimulationEnabled(IsStreamingCompleted);
+		}
+	});
 }
 
 void UModularVehicleExtendComponent::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
@@ -124,6 +189,8 @@ void UModularVehicleExtendComponent::GetLifetimeReplicatedProps(TArray<class FLi
 
 	DOREPLIFETIME(ThisClass, CurrentModules);
 	DOREPLIFETIME(ThisClass, VehicleSeats);
+	DOREPLIFETIME(ThisClass, DriverState);
+	DOREPLIFETIME(ThisClass, CenterOfMassSettings);
 }
 
 void UModularVehicleExtendComponent::TickComponent(float DeltaTime, enum ELevelTick TickType,
@@ -133,15 +200,8 @@ void UModularVehicleExtendComponent::TickComponent(float DeltaTime, enum ELevelT
 
 	UpdateAttachment(DeltaTime);
 	UpdateStreamingLevel();
-
-	// Reset inputs.
-	if (!IsLocallyControlled())
-	{
-		if (const auto PT = VehicleSimulationPT.Get())
-		{
-			PT->VehicleInputs.Container = FModuleInputContainer();
-		}
-	}
+	UpdateDriverControl();
+	TickCenterOfMass();
 }
 
 void UModularVehicleExtendComponent::BroadcastSimComponentCreated(USceneComponent* Component, int32 TransformIndex, const Chaos::FSimTreeUpdates& Updates)
