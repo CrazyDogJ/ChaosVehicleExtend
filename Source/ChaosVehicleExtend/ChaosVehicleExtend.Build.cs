@@ -46,6 +46,7 @@ public class ChaosVehicleExtend : ModuleRules
 				"Slate",
 				"SlateCore",
 				"ChaosVehiclesCore",
+				"PhysicsCore",
 				"Chaos",
 				"GeometryCollectionEngine"
 				// ... add private dependencies that you statically link with here ...	

@@ -33,10 +33,11 @@ struct FVehicleSeat
 	FName Socket;
 
 	UPROPERTY(BlueprintReadWrite, EditAnywhere)
-	FTransform Offset;
+	FTransform Offset = FTransform::Identity;
 };
 
 class AAIController;
+class UGeometryCollectionComponent;
 class UInputMappingContext;
 struct FVehicleMassTracking;
 
@@ -285,6 +286,13 @@ private:
 	TOptional<bool> LastStreamingReady;
 	TSharedPtr<FVehicleMassTracking> MassTracking;
 
+	FActorComponentTickFunction VehicleVisualTick;
+	TArray<TWeakObjectPtr<UGeometryCollectionComponent>> DeferredVisuals;
+	void DeferExistingVehicleVisuals();
+	void DeferVehicleVisual(UPrimitiveComponent* Component);
+	void RestoreVehicleVisuals();
+	void UpdateVehicleVisuals();
+
 	bool CanClaimControl() const;
 	void UpdateDriverControl();
 	void PublishDriverState();
@@ -311,8 +319,8 @@ protected:
 	virtual void OnCreatePhysicsState() override;
 	virtual void OnDestroyPhysicsState() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void RegisterComponentTickFunctions(bool bRegister) override;
 	void BroadcastSimComponentCreated(USceneComponent* Component, int32 TransformIndex, const Chaos::FSimTreeUpdates& Updates);
-	void UpdateAttachment(const float DeltaSecond);
 
 	void UpdateStreamingLevel();
 	

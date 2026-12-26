@@ -2,6 +2,10 @@
 
 #include "ModularVehicleExtendComponent.h"
 
+#include "LockedModularVehicleSimulation.h"
+
+#include "GeometryCollection/GeometryCollectionComponent.h"
+#include "Misc/App.h"
 #include "Net/UnrealNetwork.h"
 #include "Physics/Experimental/PhysScene_Chaos.h"
 #include "PBDRigidsSolver.h"
@@ -14,11 +18,104 @@
 
 UModularVehicleExtendComponent::UModularVehicleExtendComponent()
 {
+	VehicleVisualTick.bCanEverTick = true;
+	VehicleVisualTick.bAllowTickOnDedicatedServer = false;
+	VehicleVisualTick.TickGroup = TG_PostPhysics;
+	VehicleVisualTick.EndTickGroup = TG_PostPhysics;
+}
+
+void UModularVehicleExtendComponent::RegisterComponentTickFunctions(bool bRegister)
+{
+	Super::RegisterComponentTickFunctions(bRegister);
+	if (!bRegister)
+	{
+		RestoreVehicleVisuals();
+		VehicleVisualTick.UnRegisterTickFunction();
+	}
+	else if (ClusterUnionComponent && GetWorld()->IsGameWorld() && FApp::CanEverRender()
+		&& GetNetMode() != NM_DedicatedServer && SetupActorComponentTickFunction(&VehicleVisualTick))
+	{
+		VehicleVisualTick.Target = this;
+		DeferExistingVehicleVisuals();
+	}
+}
+
+void UModularVehicleExtendComponent::DeferExistingVehicleVisuals()
+{
+	// A replicated union may already have children when ticks or physics are recreated.
+	if (VehicleVisualTick.IsTickFunctionRegistered() && IsValid(ClusterUnionComponent))
+	{
+		for (UPrimitiveComponent* Component : ClusterUnionComponent->GetPrimitiveComponents())
+		{
+			DeferVehicleVisual(Component);
+		}
+	}
+}
+
+void UModularVehicleExtendComponent::DeferVehicleVisual(UPrimitiveComponent* Component)
+{
+	auto* Collection = Cast<UGeometryCollectionComponent>(Component);
+	if (VehicleVisualTick.IsTickFunctionRegistered() && IsValid(Collection) && Collection->GetCustomRenderer()
+		&& Collection->GetUpdateCustomRendererOnPostPhysicsSync() && !Collection->IsRootBroken())
+	{
+		// Chaos pulls the collection before it moves the parent union. Only take over
+		// renderers which would normally refresh during that early callback.
+		Collection->SetUpdateCustomRendererOnPostPhysicsSync(false);
+		DeferredVisuals.AddUnique(Collection);
+	}
+}
+
+void UModularVehicleExtendComponent::RestoreVehicleVisuals()
+{
+	for (const auto& WeakCollection : DeferredVisuals)
+	{
+		if (auto* Collection = WeakCollection.Get())
+		{
+			Collection->SetUpdateCustomRendererOnPostPhysicsSync(true);
+		}
+	}
+	DeferredVisuals.Reset();
+}
+
+void UModularVehicleExtendComponent::UpdateVehicleVisuals()
+{
+	for (int32 Index = DeferredVisuals.Num() - 1; Index >= 0; --Index)
+	{
+		auto* Collection = DeferredVisuals[Index].Get();
+		if (!Collection)
+		{
+			DeferredVisuals.RemoveAtSwap(Index);
+			continue;
+		}
+		if (!IsValid(ClusterUnionComponent) || !Collection->IsRegistered() || Collection->IsRootBroken())
+		{
+			Collection->SetUpdateCustomRendererOnPostPhysicsSync(true);
+			DeferredVisuals.RemoveAtSwap(Index);
+			if (Collection->IsRegistered())
+			{
+				Collection->RefreshCustomRenderer();
+			}
+			continue;
+		}
+		if (Collection->IsAttachedTo(ClusterUnionComponent))
+		{
+			// Preserve the interpolated particle poses, including wheel spin, travel
+			// and steering. Only their component-space reference frame has changed.
+			Collection->RebaseDynamicCollectionTransformsOnNewWorldTransform();
+		}
+		Collection->RefreshCustomRenderer();
+	}
 }
 
 void UModularVehicleExtendComponent::OnCreatePhysicsState()
 {
 	Super::OnCreatePhysicsState();
+	if (VehicleSimulationPT)
+	{
+		// UE 5.8.4 registers the component, not the simulation pointer. Install before the first step.
+		VehicleSimulationPT = MakeUnique<FLockedModularVehicleSimulation>(*VehicleSimulationPT);
+	}
+	DeferExistingVehicleVisuals();
 	RefreshCenterOfMass();
 	LastStreamingReady.Reset();
 
@@ -47,6 +144,7 @@ void UModularVehicleExtendComponent::OnCreatePhysicsState()
 
 void UModularVehicleExtendComponent::OnDestroyPhysicsState()
 {
+	RestoreVehicleVisuals();
 	StopCenterOfMass();
 	if (bAppliedCorrection && ClusterUnionComponent)
 	{
@@ -95,13 +193,34 @@ void UModularVehicleExtendComponent::AddVehicleModule(AVehicleModuleBaseActor* M
 
 void UModularVehicleExtendComponent::AddAttachment(const FVehicleSeat& SeatSetting, const bool bAttach)
 {
-	if (SeatSetting.Actor && SeatSetting.Primitive)
+	if (!IsValid(SeatSetting.Actor) || !IsValid(SeatSetting.Primitive))
 	{
-		if (bAttach)
+		return;
+	}
+
+	if (bAttach)
+	{
+		if (!SeatSetting.Actor->AttachToComponent(SeatSetting.Primitive,
+			FAttachmentTransformRules::SnapToTargetIncludingScale, SeatSetting.Socket))
 		{
-			SeatSetting.Actor->AttachToComponent(SeatSetting.Primitive, FAttachmentTransformRules::SnapToTargetIncludingScale, SeatSetting.Socket);
+			return;
 		}
-		
+		if (!SeatSetting.Offset.Equals(FTransform::Identity))
+		{
+			SeatSetting.Actor->SetActorRelativeTransform(SeatSetting.Offset);
+		}
+	}
+
+	FVehicleSeat* Existing = VehicleSeats.FindByPredicate([Actor = SeatSetting.Actor](const FVehicleSeat& Seat)
+	{
+		return Seat.Actor == Actor;
+	});
+	if (Existing)
+	{
+		*Existing = SeatSetting;
+	}
+	else
+	{
 		VehicleSeats.Add(SeatSetting);
 	}
 }
@@ -123,24 +242,6 @@ void UModularVehicleExtendComponent::RemoveAttachment(AActor* Actor, const bool 
 			}
 			
 			VehicleSeats.RemoveAt(Index);
-		}
-	}
-}
-
-void UModularVehicleExtendComponent::UpdateAttachment(const float DeltaSecond)
-{
-	// 修复：复制未解析的座位成员可能为空，移动 Actor 的回调也可能修改座位数组。
-	const auto Seats = VehicleSeats;
-	for (const auto& Seat : Seats)
-	{
-		if (IsValid(Seat.Actor) && IsValid(Seat.Primitive) && Seat.Actor->GetAttachParentActor() == GetOwner())
-		{
-			// The socket already follows the interpolated chassis. Extrapolating by frame time
-			// causes the seat to lurch when the render frame rate changes.
-			const auto SocketTransform = Seat.Primitive->GetSocketTransform(Seat.Socket);
-			const auto TransformedLocation = SocketTransform.TransformPosition(Seat.Offset.GetLocation());
-			const auto TransformedRotator = SocketTransform.TransformRotation(Seat.Offset.GetRotation());
-			Seat.Actor->SetActorTransform(FTransform(TransformedRotator, TransformedLocation));
 		}
 	}
 }
@@ -196,9 +297,14 @@ void UModularVehicleExtendComponent::GetLifetimeReplicatedProps(TArray<class FLi
 void UModularVehicleExtendComponent::TickComponent(float DeltaTime, enum ELevelTick TickType,
 	FActorComponentTickFunction* ThisTickFunction)
 {
+	if (ThisTickFunction == &VehicleVisualTick)
+	{
+		UpdateVehicleVisuals();
+		return;
+	}
+
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-	UpdateAttachment(DeltaTime);
 	UpdateStreamingLevel();
 	UpdateDriverControl();
 	TickCenterOfMass();
@@ -234,6 +340,7 @@ void UModularVehicleExtendComponent::AddComponentToSimulationImpl(UPrimitiveComp
 	const TArray<FClusterUnionBoneData>& BonesData, const TArray<FClusterUnionBoneData>& RemovedBoneIDs, bool bIsNew)
 {
 	Super::AddComponentToSimulationImpl(Component, BonesData, RemovedBoneIDs, bIsNew);
+	DeferVehicleVisual(Component);
 
 	TSet<int32> BoneIDsSet;
 	Algo::Transform(BonesData, BoneIDsSet, &FClusterUnionBoneData::ID);
@@ -243,6 +350,15 @@ void UModularVehicleExtendComponent::AddComponentToSimulationImpl(UPrimitiveComp
 void UModularVehicleExtendComponent::RemoveComponentFromSimulationImpl(UPrimitiveComponent* InComponent,
 	const TArray<FClusterUnionBoneData>& RemovedBonesData)
 {
+	if (auto* Collection = Cast<UGeometryCollectionComponent>(InComponent);
+		IsValid(Collection) && DeferredVisuals.RemoveSingleSwap(Collection) != 0)
+	{
+		Collection->SetUpdateCustomRendererOnPostPhysicsSync(true);
+		if (Collection->IsRegistered())
+		{
+			Collection->RefreshCustomRenderer();
+		}
+	}
 	Super::RemoveComponentFromSimulationImpl(InComponent, RemovedBonesData);
 
 	RemovingComponents.Remove(InComponent);

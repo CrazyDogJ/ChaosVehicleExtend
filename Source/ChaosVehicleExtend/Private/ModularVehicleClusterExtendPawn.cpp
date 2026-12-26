@@ -4,6 +4,7 @@
 #include "ModularVehicleClusterExtendPawn.h"
 
 #include "ModularVehicleExtendComponent.h"
+#include "VehicleOverlapClusterComponent.h"
 #include "Components/InputComponent.h"
 #include "Engine/InputDelegateBinding.h"
 #include "Engine/LocalPlayer.h"
@@ -12,7 +13,9 @@
 #include "InputMappingContext.h"
 
 AModularVehicleClusterExtendPawn::AModularVehicleClusterExtendPawn(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer.SetDefaultSubobjectClass(TEXT("VehicleSimComponent0"), UModularVehicleExtendComponent::StaticClass()))
+	: Super(ObjectInitializer
+		.SetDefaultSubobjectClass<UVehicleOverlapClusterComponent>(TEXT("ClusterUnionVehicleComponent0"))
+		.SetDefaultSubobjectClass<UModularVehicleExtendComponent>(TEXT("VehicleSimComponent0")))
 {
 	VehicleExtendComponent = Cast<UModularVehicleExtendComponent>(VehicleSimComponent);
 }
