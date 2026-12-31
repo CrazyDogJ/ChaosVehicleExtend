@@ -55,7 +55,11 @@ bool FVehicleTreeUpdateTest::RunTest(const FString& Parameters)
 #endif
 		// No proxy is needed to consume tree updates. Skip the actual rigid body simulation.
 		FModularVehicleAsyncOutput Output;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		Sim.Simulate(nullptr, 1.f / 60, FModularVehicleAsyncInput(), Output, nullptr);
+#else
+		Sim.Simulate(nullptr, 1.f / 60, FModularVehicleAsyncInput(), Output, nullptr, nullptr);
+#endif
 	};
 	Step();
 	Step();

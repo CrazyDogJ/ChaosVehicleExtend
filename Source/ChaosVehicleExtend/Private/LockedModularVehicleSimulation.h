@@ -1,8 +1,9 @@
 #pragma once
 
 #include "ChaosModularVehicle/ModularVehicleSimulationCU.h"
+#include "Misc/EngineVersionComparison.h"
 
-// UE 5.8.4 takes a shared lock in both ActionTreeUpdates and GenerateReplicationStructure.
+// UE 5.8.4 and 5.9 take a shared lock in both ActionTreeUpdates and GenerateReplicationStructure.
 // Only Simulate is virtual. Keep the engine's simulation and replace its tree update step.
 class FLockedModularVehicleSimulation final : public FModularVehicleSimulation
 {
@@ -22,6 +23,7 @@ public:
 		VehicleSimulationCallback = MoveTemp(Initial.VehicleSimulationCallback);
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 	virtual void Simulate(UWorld* World, float DeltaSeconds, const FModularVehicleAsyncInput& Input,
 		FModularVehicleAsyncOutput& Output, IPhysicsProxyBase* Proxy) override
 	{
@@ -29,6 +31,15 @@ public:
 		ApplyPendingTreeUpdates();
 		SimulateModuleTree(World, DeltaSeconds, Input, Output, Proxy);
 	}
+#else
+	virtual void Simulate(UWorld* World, float DeltaSeconds, const FModularVehicleAsyncInput& Input,
+		FModularVehicleAsyncOutput& Output, IPhysicsProxyBase* Proxy, Chaos::FPBDRigidParticleHandle* RigidHandle) override
+	{
+		RootParticle = RigidHandle;
+		ApplyPendingTreeUpdates();
+		SimulateModuleTree(World, DeltaSeconds, Input, Output, Proxy, RigidHandle);
+	}
+#endif
 
 private:
 	void ApplyPendingTreeUpdates()
